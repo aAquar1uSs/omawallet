@@ -16,6 +16,9 @@ month's balance; click it for a keyboard-first panel:
   with your average, best month and target streak. **Goals** (a trip, a car, a safety cushion) have a target,
   optional deadline and color; put money in or take it out, and each goal shows its progress and
   "≈ X a month to make it". Moving money into a goal is a transfer, not spending: it never adds a transaction.
+
+  ![omawallet savings overview](preview-savings.png)
+
 - **Convert**: type an amount, pick From/To (searchable), see the result live at the latest saved rates,
   with the rate both ways. Swap with the ⇄ button or `Ctrl+S`. Nothing is recorded.
 - **Debts**: what you owe and what you're owed, with due dates, reminders, partial repayments and a

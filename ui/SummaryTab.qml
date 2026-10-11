@@ -242,7 +242,7 @@ Item {
                     var parts = []
                     if (s.targetAmount !== null && s.targetAmount === 0) parts.push("no income yet")
                     else if (s.targetAmount !== null)
-                        parts.push(Math.round(s.fraction * 100) + "% of " + root.mainMoney(s.targetAmount) + " target")
+                        parts.push(s.fraction >= 1 ? "target hit" : Math.round(s.fraction * 100) + "% of target")
                     else parts.push("no target set")
                     if (s.goalCount > 0) parts.push(root.mainMoney(s.inGoals) + " in goals")
                     return parts.join(" · ")
