@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.aaquar1uss.omawallet",
+  "name": "omawallet",
+  "version": "0.4.0",
+  "author": "Oleksandr Panchenko",
+  "license": "MIT",
+  "description": "Track expenses and income from your bar: quick add, debts with reminders, recurring payments, multi-currency summaries, charts and a converter. Local SQLite, no account; optional daily exchange rates.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "omawallet",
+    "description": "Wallet icon with this month's balance; click for quick add, history, summary and charts",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
