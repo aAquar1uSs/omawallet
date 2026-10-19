@@ -157,14 +157,19 @@ BarWidget {
     function ipcSavings() {
         var s = db.savingsStatus()
         var mc = db.mainCurrency
+        var t = db.totalSavings()
         function amt(v) { return v === null ? null : db.amountString(v, mc) }
         return JSON.stringify({
             mainCurrency: mc, target: s.target, targetAmount: amt(s.targetAmount), saved: amt(s.saved),
             leftToSpend: amt(s.leftToSpend), inGoals: amt(s.inGoals), movedToGoals: amt(s.contributed),
+            existing: t ? t.existing : null, savedSince: t && t.existing ? amt(t.since) : null,
+            repaidToSavings: t ? amt(t.repaid) : null, total: t ? amt(t.total) : null,
             goals: db.goals.map(function(g) {
                 var p = db.goalProgress(g)
                 var need = db.goalMonthlyNeeded(g)
+                var opening = db.goalOpening(g)
                 return { id: g.id, name: g.name, currency: g.currency, target: g.target, saved: p.saved,
+                    alreadySaved: opening === "0" ? null : opening,
                     remaining: p.remaining, reached: p.reached, deadline: g.deadline || null,
                     perMonth: need && !need.overdue ? db.amountString(need.perMonth, g.currency) : null }
             })

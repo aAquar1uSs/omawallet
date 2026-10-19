@@ -31,6 +31,22 @@ Item {
     readonly property string payValue: root.db && root.payDebt ? root.db.parseAmount(payAmount.text, root.payDebt.currency) : ""
     readonly property string payRemaining: root.db && root.payDebt ? root.db.debtRemaining(root.payDebt) : "0"
     readonly property bool payTooMuch: root.payValue !== "" && root.db.amountCmp(root.payValue, root.payRemaining) > 0
+    // Where money owed to you goes: "income" (a transaction), "savings" or "goal:<id>".
+    property string payDest: "income"
+    readonly property bool payToSavings: root.payDebt !== null && root.payDebt.direction === "owed" && root.payDest !== "income"
+    readonly property var payDestOptions: {
+        var out = [{ value: "income", label: "Income (adds a transaction)" }, { value: "savings", label: "Savings (no transaction)" }]
+        var goals = root.db && root.payDebt ? root.db.goals : []
+        for (var i = 0; i < goals.length; ++i)
+            if (goals[i].currency === root.payDebt.currency)                 // moves are in the goal's currency
+                out.push({ value: "goal:" + goals[i].id, label: "Goal: " + goals[i].name })
+        return out
+    }
+    function destLabel(v) {
+        var o = root.payDestOptions
+        for (var i = 0; i < o.length; ++i) if (o[i].value === v) return o[i].label
+        return ""
+    }
 
     property bool showSettled: false
     property var expanded: ({})            // debt id → history visible
@@ -129,6 +145,8 @@ Item {
         payAmount.text = root.db.amountText(root.db.debtRemaining(d))
         payDate.text = root.db.today()
         payNote.text = ""
+        root.payDest = "income"
+        payDestPicker.value = "income"
         Qt.callLater(function() { payAmount.forceActiveFocus(); payAmount.selectAll() })
         return true
     }
@@ -141,10 +159,12 @@ Item {
         if (root.payTooMuch) { root.toast.show("That's more than the " + root.money(rem, d.currency) + " left"); return }
         if (!root.db.isIsoDate(payDate.text)) { root.toast.show("Date must be YYYY-MM-DD"); return }
         var settles = root.db.amountCmp(root.payValue, rem) === 0
+        var dest = root.payToSavings ? root.payDest : "income"
+        var where = dest === "income" ? "" : " · " + (dest === "savings" ? "added to savings" : "put into " + root.destLabel(dest).replace(/^Goal: /, ""))
         root.db.confirmDebtPayment(d.id, root.payValue, payDate.text, payNote.text, function(ok) {
             if (!ok) return
-            root.toast.show(settles ? "Payment recorded · debt settled" : "Payment recorded")
-        })
+            root.toast.show((settles ? "Payment recorded · debt settled" : "Payment recorded") + where)
+        }, dest)
         root.payId = -1
     }
 
@@ -364,6 +384,22 @@ Item {
                     KeyNavigation.tab: payAmount
                 }
             }
+            RowLayout {
+                visible: root.payDebt !== null && root.payDebt.direction === "owed"
+                Layout.fillWidth: true
+                spacing: Style.spacing.controlGap
+                Caption { text: "Goes to" }
+                Dropdown {
+                    id: payDestPicker
+                    showLabel: false
+                    implicitWidth: Style.space(260)
+                    value: "income"
+                    options: root.payDestOptions
+                    foreground: root.foreground
+                    onChanged: function(v) { root.payDest = v }
+                }
+                Item { Layout.fillWidth: true }
+            }
             Text {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
@@ -375,8 +411,12 @@ Item {
                     if (root.payTooMuch) return "That's more than the " + root.money(rem, d.currency) + " left on this debt."
                     var what = d.direction === "owe" ? "an expense" : "income"
                     var after = root.db.amountSub(rem, root.payValue)
-                    return "This adds " + what + " of " + root.money(root.payValue, d.currency) + " (category Debt) to Transactions and statistics · "
-                        + (!root.db.amountPositive(after) ? "the debt will be settled." : root.money(after, d.currency) + " will remain.")
+                    var left = !root.db.amountPositive(after) ? "the debt will be settled." : root.money(after, d.currency) + " will remain."
+                    if (root.payToSavings)
+                        return root.money(root.payValue, d.currency) + " goes straight to "
+                            + (root.payDest === "savings" ? "your savings" : "the goal " + root.destLabel(root.payDest).replace(/^Goal: /, ""))
+                            + ": no transaction, this month's income stays the same, Total savings grows · " + left
+                    return "This adds " + what + " of " + root.money(root.payValue, d.currency) + " (category Debt) to Transactions and statistics · " + left
                 }
                 color: root.payTooMuch ? root.db.expenseColor : root.muted
                 font.family: Style.font.family
@@ -540,14 +580,18 @@ Item {
                             Caption { text: pay.modelData.date; Layout.preferredWidth: Style.space(90) }
                             Caption {
                                 Layout.fillWidth: true
-                                text: root.money(pay.modelData.amount, row.debt.currency) + (pay.modelData.note ? "  ·  " + pay.modelData.note : "")
+                                text: root.money(pay.modelData.amount, row.debt.currency)
+                                    + (Number(pay.modelData.toSavings) === 1
+                                        ? "  ·  → " + (pay.modelData.goalName ? pay.modelData.goalName : "savings") : "")
+                                    + (pay.modelData.note ? "  ·  " + pay.modelData.note : "")
                                 color: root.foreground
                                 elide: Text.ElideRight
                             }
                             Button {
                                 readonly property int key: -Number(pay.modelData.id) - 1
                                 iconText: root.armedId === key ? "" : ""
-                                tooltipText: "Delete payment (also removes its transaction)"
+                                tooltipText: Number(pay.modelData.toSavings) === 1
+                                    ? "Delete payment (also takes it back out of savings)" : "Delete payment (also removes its transaction)"
                                 foreground: root.armedId === key ? Color.urgent : Qt.darker(root.foreground, 1.4)
                                 onClicked: if (root.arm(key)) root.db.deleteDebtPayment(pay.modelData.id)
                             }

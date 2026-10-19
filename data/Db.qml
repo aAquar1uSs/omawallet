@@ -73,6 +73,8 @@ QtObject {
     readonly property var goals: root.data.goals || []
     // Monthly savings target ({ mode: "amount"|"percent", value, currency }) or null.
     readonly property var savingsTarget: Db.savingsTarget(root.data)
+    // Savings the user already had ({ amount, currency, date }) or null.
+    readonly property var existingSavings: Db.existingSavings(root.data)
 
     function setting(key, fallback) {
         var v = root.data.settings ? root.data.settings[key] : undefined
@@ -197,7 +199,9 @@ QtObject {
         var d = new Date()
         return Db.savingsStats(history, d.getFullYear() + "-" + Db.pad2(d.getMonth() + 1))
     }
+    function totalSavings() { return Db.totalSavings(root.data, root.mainCurrency) }
     function goalProgress(goal) { return Db.goalProgress(goal) }
+    function goalOpening(goal) { return Db.goalOpening(goal) }
     function goalMonthlyNeeded(goal) { return Db.goalMonthlyNeeded(goal, Db.today()) }
     function goalSlices() { return Db.goalSlices(root.data, root.mainCurrency) }
     function categoryIdByName(name, type) {
@@ -572,9 +576,15 @@ QtObject {
             if (out.split("\n").pop() !== "1") root.fail("The amount can't be less than what's already been repaid")
         })
     }
-    function deleteDebt(id) { return root._write("debt-delete", function() { return Db.deleteDebtSql(id) }) }
+    function deleteDebt(id) {
+        return root._write("debt-delete", function() { return Db.deleteDebtSql(id) }, function(out) {
+            if (out.split("\n").pop() !== "1") root.fail("Can't delete it: a goal has already spent a repayment it received")
+        })
+    }
     // The only path from a debt into transactions. `done(ok)` reports the outcome.
-    function confirmDebtPayment(id, amount, dateIso, note, done) {
+    // `dest` (money owed to you): "income" (default) | "savings" | "goal:<id>";
+    // the last two record no transaction (see Db.confirmDebtPaymentSql).
+    function confirmDebtPayment(id, amount, dateIso, note, done, dest) {
         var d = root.findDebt(id)
         if (!d || Dec.cmp(String(amount), Db.debtRemaining(d)) > 0) {      // exact guard
             root.fail("Payment not recorded: it's more than what's left on this debt")
@@ -582,15 +592,18 @@ QtObject {
             return false
         }
         return root._write("debt-payment", function() {
-            return Db.confirmDebtPaymentSql(id, amount, dateIso, note)
+            return Db.confirmDebtPaymentSql(id, amount, dateIso, note, dest)
         }, function(out) {
             var ok = out.split("\n").pop() === "1"
-            if (!ok) root.fail("Payment not recorded: it's more than what's left on this debt")
+            if (!ok) root.fail(dest && dest !== "income" ? "Payment not recorded: the goal is gone or uses another currency"
+                                                         : "Payment not recorded: it's more than what's left on this debt")
             if (done) done(ok)
         })
     }
     function deleteDebtPayment(paymentId) {
-        return root._write("delete", function() { return Db.deleteDebtPaymentSql(paymentId) })
+        return root._write("delete", function() { return Db.deleteDebtPaymentSql(paymentId) }, function(out) {
+            if (out.split("\n").pop() !== "1") root.fail("Can't remove it: the goal it went into has spent it since")
+        })
     }
 
     // ---- recurring
@@ -610,9 +623,22 @@ QtObject {
         return null
     }
     function addGoal(f) { return root._write("goal", function() { return Db.addGoalSql(f) }) }
+    // `f.opening` (optional) sets the opening balance; it can't drop below
+    // what was taken out since.
     function updateGoal(id, f) {
+        var g = root.findGoal(id)
+        if (g && f.opening !== undefined) {                                  // exact guard
+            var after = Dec.add(Dec.sub(Db.goalBalance(g), Db.goalOpening(g)), f.opening === "" ? "0" : String(f.opening))
+            if (after.charAt(0) === "-") {
+                root.fail("Already saved can't be less than what was taken out of the goal")
+                return false
+            }
+        }
         return root._write("goal", function() { return Db.updateGoalSql(id, f) }, function(out) {
-            if (out.split("\n").pop() !== "1") root.fail("The currency can't change once money is in the goal")
+            var lines = out.split("\n")
+            if (lines[0] !== "1") root.fail("The currency can't change once money is in the goal")
+            else if (f.opening !== undefined && lines[1] !== "1")
+                root.fail("Already saved can't be less than what was taken out of the goal")
         })
     }
     function deleteGoal(id) { return root._write("goal-delete", function() { return Db.deleteGoalSql(id) }) }
@@ -647,6 +673,12 @@ QtObject {
     }
     function clearSavingsTarget() {
         return root._write("setting", function() { return Db.clearSavingsTargetSql() })
+    }
+    function setExistingSavings(amount, currency, dateIso) {
+        return root._write("setting", function() { return Db.setExistingSavingsSql(amount, currency, dateIso) })
+    }
+    function clearExistingSavings() {
+        return root._write("setting", function() { return Db.clearExistingSavingsSql() })
     }
 
     function setNotify(key, on) {

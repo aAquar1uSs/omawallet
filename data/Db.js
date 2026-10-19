@@ -163,6 +163,20 @@ var MIGRATIONS = [
   + " );"
   + " CREATE INDEX IF NOT EXISTS idx_goal_moves_goal ON goal_moves(goal_id);"
   + " PRAGMA user_version = 3;"
+  + " COMMIT;",
+  // 4: a goal's opening balance (money saved before omawallet): an 'in' move
+  // flagged `opening`, never counted as a month's contribution.
+  "BEGIN;"
+  + " ALTER TABLE goal_moves ADD COLUMN opening INTEGER NOT NULL DEFAULT 0;"
+  + " PRAGMA user_version = 4;"
+  + " COMMIT;",
+  // 5: repayments of money owed to you can go straight to savings (no
+  // transaction), optionally into a goal through a linked move.
+  "BEGIN;"
+  + " ALTER TABLE debt_payments ADD COLUMN to_savings INTEGER NOT NULL DEFAULT 0;"
+  + " ALTER TABLE goal_moves ADD COLUMN debt_payment_id INTEGER;"
+  + " CREATE INDEX IF NOT EXISTS idx_goal_moves_debt_payment ON goal_moves(debt_payment_id);"
+  + " PRAGMA user_version = 5;"
   + " COMMIT;"
 ]
 
@@ -502,9 +516,25 @@ function loadSql(year, month, fallbackMain) {
     + "   WHEN cr.per_usd > 0 AND mr.per_usd > 0 THEN CAST(hx.amount AS REAL) * mr.per_usd / cr.per_usd END AS conv"
     + "   FROM hx CROSS JOIN m"
     + "   LEFT JOIN rates mr ON mr.date = hx.rate_date AND mr.currency = m.main"
-    + "   LEFT JOIN rates cr ON cr.date = hx.rate_date AND cr.currency = hx.currency)"
+    + "   LEFT JOIN rates cr ON cr.date = hx.rate_date AND cr.currency = hx.currency),"
+    // Existing savings: every entry on or after its "as of" day, converted
+    // like the history (no rows while the setting is unset).
+    + " sx AS (SELECT t.type, t.amount, t.currency,"
+    + "   COALESCE((SELECT max(date) FROM rates WHERE date <= date(t.occurred_at, 'unixepoch', 'localtime')),"
+    + "   (SELECT min(date) FROM rates)) AS rate_date"
+    + "   FROM transactions t WHERE date(t.occurred_at, 'unixepoch', 'localtime')"
+    + "   >= (SELECT value FROM settings WHERE key = 'savings_existing_date')),"
+    + " sc AS (SELECT sx.type, CASE WHEN sx.currency = m.main THEN CAST(sx.amount AS REAL)"
+    + "   WHEN cr.per_usd > 0 AND mr.per_usd > 0 THEN CAST(sx.amount AS REAL) * mr.per_usd / cr.per_usd END AS conv"
+    + "   FROM sx CROSS JOIN m"
+    + "   LEFT JOIN rates mr ON mr.date = sx.rate_date AND mr.currency = m.main"
+    + "   LEFT JOIN rates cr ON cr.date = sx.rate_date AND cr.currency = sx.currency)"
     + " SELECT json_object("
     + "'main', (SELECT main FROM m),"
+    + "'sinceSavings', json((SELECT json_object("
+    + "  'income', COALESCE(SUM(CASE WHEN type = 'income' THEN conv END), 0),"
+    + "  'expense', COALESCE(SUM(CASE WHEN type = 'expense' THEN conv END), 0),"
+    + "  'unconvertible', COALESCE(SUM(conv IS NULL), 0)) FROM sc)),"
     + "'history', json((SELECT json_group_array(json_object("
     + "  'month', ym, 'type', type, 'total', total, 'unconvertible', unconv)) FROM"
     + "  (SELECT ym, type, COALESCE(SUM(conv), 0) AS total, SUM(conv IS NULL) AS unconv FROM hc GROUP BY ym, type))),"
@@ -512,16 +542,18 @@ function loadSql(year, month, fallbackMain) {
     + "  'id', g.id, 'name', g.name, 'target', g.target, 'currency', g.currency, 'deadline', g.deadline,"
     + "  'color', g.color, 'createdAt', g.created_at,"
     + "  'moves', json((SELECT json_group_array(json_object("
-    + "    'id', v.id, 'direction', v.direction, 'amount', v.amount, 'date', v.moved_date, 'note', v.note))"
-    + "    FROM (SELECT * FROM goal_moves WHERE goal_id = g.id ORDER BY moved_date DESC, id DESC) v))))"
+    + "    'id', v.id, 'direction', v.direction, 'amount', v.amount, 'date', v.moved_date, 'note', v.note,"
+    + "    'opening', v.opening, 'debtPaymentId', v.debt_payment_id))"
+    + "    FROM (SELECT * FROM goal_moves WHERE goal_id = g.id ORDER BY opening, moved_date DESC, id DESC) v))))"
     + "  FROM (SELECT * FROM goals ORDER BY deadline IS NULL, deadline, id) g)),"
     + "'debts', json((SELECT json_group_array(json_object("
     + "  'id', d.id, 'direction', d.direction, 'person', d.person, 'amount', d.amount,"
     + "  'currency', d.currency, 'note', d.note, 'startDate', d.start_date, 'dueDate', d.due_date,"
     + "  'remindDays', d.remind_days, 'lastNotified', d.last_notified,"
     + "  'payments', json((SELECT json_group_array(json_object("
-    + "    'id', p.id, 'amount', p.amount, 'date', p.paid_date, 'note', p.note,"
-    + "    'transactionId', (SELECT id FROM transactions WHERE debt_payment_id = p.id)))"
+    + "    'id', p.id, 'amount', p.amount, 'date', p.paid_date, 'note', p.note, 'toSavings', p.to_savings,"
+    + "    'transactionId', (SELECT id FROM transactions WHERE debt_payment_id = p.id),"
+    + "    'goalName', (SELECT g.name FROM goal_moves gm JOIN goals g ON g.id = gm.goal_id WHERE gm.debt_payment_id = p.id)))"
     + "    FROM (SELECT * FROM debt_payments WHERE debt_id = d.id ORDER BY paid_date DESC, id DESC) p))))"
     + "  FROM (SELECT * FROM debts ORDER BY due_date IS NULL, due_date, id) d)),"
     + "'recurring', json((SELECT json_group_array(json_object("
@@ -531,6 +563,9 @@ function loadSql(year, month, fallbackMain) {
     + "  'remindDays', r.remind_days, 'active', r.active, 'lastReminded', r.last_reminded))"
     + "  FROM (SELECT * FROM recurring ORDER BY active DESC, next_date, id) r"
     + "  LEFT JOIN categories c ON c.id = r.category_id)),"
+    + "'savingsDeposits', json((SELECT json_group_array(json_object("
+    + "  'amount', p.amount, 'currency', d.currency, 'date', p.paid_date))"
+    + "  FROM debt_payments p JOIN debts d ON d.id = p.debt_id WHERE p.to_savings = 1)),"
     + "'ratesDate', (SELECT max(date) FROM rates),"
     + "'latestRates', json((SELECT json_group_object(currency, per_usd) FROM rates"
     + "  WHERE date = (SELECT max(date) FROM rates))),"
@@ -567,7 +602,8 @@ function emptyLoad() {
   return {
     settings: {}, categories: [], currencies: [], transactions: [], totals: [], byCategory: [], daily: [],
     main: "", ratesDate: "", latestRates: {}, totalsMain: { income: 0, expense: 0, unconvertible: 0 },
-    byCategoryMain: [], dailyMain: [], missingDays: [], debts: [], recurring: [], goals: [], history: []
+    byCategoryMain: [], dailyMain: [], missingDays: [], debts: [], recurring: [], goals: [], history: [],
+    sinceSavings: { income: 0, expense: 0, unconvertible: 0 }, savingsDeposits: []
   }
 }
 
@@ -857,30 +893,56 @@ function updateDebtSql(id, f) {
     + " SELECT changes();"
 }
 
+// Repayments the debt put into goals are removed with it, unless a goal's
+// later withdrawals rely on them. Prints 1 when deleted, 0 when refused.
 function deleteDebtSql(id) {
   var i = int(id)
+  var payments = "(SELECT id FROM debt_payments WHERE debt_id = " + i + ")"
+  var fromDebt = "(SELECT SUM(CAST(x.amount AS REAL)) FROM goal_moves x WHERE x.goal_id = gm.goal_id AND x.debt_payment_id IN " + payments + ")"
+  var ok = "NOT EXISTS (SELECT 1 FROM goal_moves gm WHERE gm.debt_payment_id IN " + payments
+    + " AND " + goalBalanceExpr("gm.goal_id") + " - " + fromDebt + " < -1e-9)"
+  var movesLeft = "EXISTS (SELECT 1 FROM goal_moves WHERE debt_payment_id IN " + payments + ")"
+  // Payments cascade with their debt, so everything keyed on them goes first.
   return "BEGIN;"
-    + " DELETE FROM transactions WHERE debt_payment_id IN (SELECT id FROM debt_payments WHERE debt_id = " + i + ");"
-    + " DELETE FROM debt_payments WHERE debt_id = " + i + ";"
-    + " DELETE FROM debts WHERE id = " + i + ";"
+    + " DELETE FROM transactions WHERE debt_payment_id IN " + payments + " AND " + ok + ";"
+    + " DELETE FROM goal_moves WHERE debt_payment_id IN " + payments + " AND " + ok + ";"
+    + " DELETE FROM debt_payments WHERE debt_id = " + i + " AND NOT " + movesLeft + ";"
+    + " DELETE FROM debts WHERE id = " + i + " AND NOT " + movesLeft + ";"
+    + " SELECT NOT EXISTS (SELECT 1 FROM debts WHERE id = " + i + ");"
     + " COMMIT;"
 }
 
 // Records a confirmed (partial) payment AND its transaction atomically.
 // Overpayment is checked exactly in JS first; the REAL guard here is a safety
 // net. Prints 1 when recorded, 0 when not.
-function confirmDebtPaymentSql(debtId, amount, dateIso, note) {
+//
+// `dest` (money owed to you only): "income" / empty adds the transaction;
+// "savings" records the payment straight to savings with no transaction;
+// "goal:<id>" does the same and puts it into that goal (same currency only).
+function confirmDebtPaymentSql(debtId, amount, dateIso, note, dest) {
   var i = int(debtId)
   var amt = canonicalAmount(amount)
   var date = dateIso || today()
   if (!isIsoDate(date)) throw new Error("invalid date: " + date)
   var n = nullable(note)
+  var to = paymentDestination(dest)
   var remaining = "(CAST(d.amount AS REAL) - COALESCE((SELECT SUM(CAST(amount AS REAL)) FROM debt_payments WHERE debt_id = d.id), 0))"
   var txType = "CASE d.direction WHEN 'owe' THEN 'expense' ELSE 'income' END"
-  return "BEGIN;"
-    + " INSERT INTO debt_payments (debt_id, amount, paid_date, note, created_at)"
-    + " SELECT d.id, " + q(amt) + ", " + q(date) + ", " + n + ", " + now()
-    + " FROM debts d WHERE d.id = " + i + " AND CAST(" + q(amt) + " AS REAL) <= " + remaining + " + 1e-9;"
+  var insert = "BEGIN;"
+    + " INSERT INTO debt_payments (debt_id, amount, paid_date, note, created_at, to_savings)"
+    + " SELECT d.id, " + q(amt) + ", " + q(date) + ", " + n + ", " + now() + ", " + (to ? 1 : 0)
+    + " FROM debts d WHERE d.id = " + i + " AND CAST(" + q(amt) + " AS REAL) <= " + remaining + " + 1e-9"
+  if (to) {
+    insert += " AND d.direction = 'owed'"
+    if (to.goalId === null) return insert + "; SELECT changes(); COMMIT;"
+    return insert + " AND EXISTS (SELECT 1 FROM goals g WHERE g.id = " + to.goalId + " AND g.currency = d.currency);"
+      + " INSERT INTO goal_moves (goal_id, direction, amount, moved_date, note, created_at, debt_payment_id)"
+      + " SELECT " + to.goalId + ", 'in', " + q(amt) + ", " + q(date) + ", 'Repaid by ' || d.person || COALESCE(' — ' || " + n + ", ''),"
+      + " " + now() + ", last_insert_rowid() FROM debts d WHERE d.id = " + i + " AND changes() = 1;"
+      + " SELECT changes();"
+      + " COMMIT;"
+  }
+  return insert + ";"
     + " INSERT INTO transactions (type, amount, currency, category_id, note, occurred_at, created_at, debt_payment_id)"
     + " SELECT " + txType + ", " + q(amt) + ", d.currency,"
     + " (SELECT id FROM categories WHERE name = 'Debt' AND type = " + txType + "),"
@@ -892,11 +954,28 @@ function confirmDebtPaymentSql(debtId, amount, dateIso, note) {
     + " COMMIT;"
 }
 
+// "income" | "savings" | "goal:<id>" → null (income) or { goalId: id|null }.
+function paymentDestination(dest) {
+  var s = String(dest || "income")
+  if (s === "income") return null
+  if (s === "savings") return { goalId: null }
+  var m = /^goal:(\d+)$/.exec(s)
+  if (!m) throw new Error("invalid destination: " + dest)
+  return { goalId: Number(m[1]) }
+}
+
+// Also removes its transaction or its goal move; refused (prints 0) when the
+// goal's later withdrawals rely on that move. Prints 1 when deleted.
 function deleteDebtPaymentSql(paymentId) {
   var i = int(paymentId)
+  var ok = "NOT EXISTS (SELECT 1 FROM goal_moves gm WHERE gm.debt_payment_id = " + i
+    + " AND " + goalBalanceExpr("gm.goal_id") + " - CAST(gm.amount AS REAL) < -1e-9)"
+  var gone = "NOT EXISTS (SELECT 1 FROM debt_payments WHERE id = " + i + ")"
   return "BEGIN;"
-    + " DELETE FROM transactions WHERE debt_payment_id = " + i + ";"
-    + " DELETE FROM debt_payments WHERE id = " + i + ";"
+    + " DELETE FROM debt_payments WHERE id = " + i + " AND " + ok + ";"
+    + " DELETE FROM transactions WHERE debt_payment_id = " + i + " AND " + gone + ";"
+    + " DELETE FROM goal_moves WHERE debt_payment_id = " + i + " AND " + gone + ";"
+    + " SELECT " + gone + ";"
     + " COMMIT;"
 }
 
@@ -1005,14 +1084,22 @@ function goalFields(f) {
   return { name: name, target: target, currency: cur, deadline: deadline ? q(deadline) : "NULL", color: color }
 }
 
+// `f.opening` (optional): what was already saved before the goal was added.
 function addGoalSql(f) {
   var v = goalFields(f)
-  return "INSERT INTO goals (name, target, currency, deadline, color, created_at) VALUES ("
+  var opening = openingAmount(f.opening)
+  var insert = "INSERT INTO goals (name, target, currency, deadline, color, created_at) VALUES ("
     + q(v.name) + ", " + q(v.target) + ", " + q(v.currency) + ", " + v.deadline + ", " + q(v.color) + ", " + now() + ");"
+  if (!opening) return insert
+  return "BEGIN; " + insert
+    + " INSERT INTO goal_moves (goal_id, direction, amount, moved_date, note, created_at, opening)"
+    + " VALUES (last_insert_rowid(), 'in', " + q(opening) + ", " + q(today()) + ", NULL, " + now() + ", 1);"
+    + " COMMIT;"
 }
 
 // The currency can't change once money has moved (the balance would change
-// meaning); prints 1 on success, 0 when refused.
+// meaning); prints 1 on success, 0 when refused. With `f.opening` defined it
+// also sets the opening balance and prints a second line (see setGoalOpeningSql).
 function updateGoalSql(id, f) {
   var i = int(id)
   var v = goalFields(f)
@@ -1020,6 +1107,35 @@ function updateGoalSql(id, f) {
     + ", deadline = " + v.deadline + ", color = " + q(v.color)
     + " WHERE id = " + i + " AND (currency = " + q(v.currency) + " OR NOT EXISTS (SELECT 1 FROM goal_moves WHERE goal_id = " + i + "));"
     + " SELECT changes();"
+    + (f.opening === undefined ? "" : " " + setGoalOpeningSql(i, f.opening))
+}
+
+// "" / null / "0" → null (no opening balance), else a canonical amount.
+function openingAmount(amount) {
+  var a = String(amount === null || amount === undefined ? "" : amount).trim()
+  return a === "" || a === "0" ? null : canonicalAmount(a)
+}
+
+// Sets (or with an empty amount removes) a goal's opening balance. Lowering
+// it below what later withdrawals took out is refused. Prints 1 when the
+// opening balance is now `amount`, 0 when not.
+function setGoalOpeningSql(goalId, amount) {
+  var i = int(goalId)
+  var amt = openingAmount(amount)
+  var mine = "goal_id = " + i + " AND opening = 1"
+  var fits = goalBalanceExpr(i) + " - CAST(amount AS REAL) + " + (amt ? "CAST(" + q(amt) + " AS REAL)" : "0") + " >= -1e-9"
+  var sql = "BEGIN;"
+  if (amt) {
+    sql += " UPDATE goal_moves SET amount = " + q(amt) + " WHERE " + mine + " AND " + fits + ";"
+      + " INSERT INTO goal_moves (goal_id, direction, amount, moved_date, note, created_at, opening)"
+      + " SELECT id, 'in', " + q(amt) + ", " + q(today()) + ", NULL, " + now() + ", 1 FROM goals WHERE id = " + i
+      + " AND NOT EXISTS (SELECT 1 FROM goal_moves WHERE " + mine + ");"
+  } else {
+    sql += " DELETE FROM goal_moves WHERE " + mine + " AND " + fits + ";"
+  }
+  return sql + " COMMIT;"
+    + " SELECT " + (amt ? "EXISTS (SELECT 1 FROM goal_moves WHERE " + mine + " AND amount = " + q(amt) + ")"
+                        : "NOT EXISTS (SELECT 1 FROM goal_moves WHERE " + mine + ")") + ";"
 }
 
 function deleteGoalSql(id) {
@@ -1077,6 +1193,21 @@ function setSavingsTargetSql(mode, value, currency) {
 
 function clearSavingsTargetSql() {
   return "DELETE FROM settings WHERE key IN ('savings_target_mode', 'savings_target', 'savings_target_currency');"
+}
+
+// Savings the user already had on `dateIso` (in `currency`); entries from that
+// day on are added to it for the total.
+function setExistingSavingsSql(amount, currency, dateIso) {
+  var cur = normCurrency(currency)
+  if (!cur) throw new Error("invalid currency: " + currency)
+  var date = dateIso || today()
+  if (!isIsoDate(date)) throw new Error("invalid date: " + date)
+  return setSettingSql("savings_existing", canonicalAmount(amount)) + " " + setSettingSql("savings_existing_currency", cur)
+    + " " + setSettingSql("savings_existing_date", date)
+}
+
+function clearExistingSavingsSql() {
+  return "DELETE FROM settings WHERE key IN ('savings_existing', 'savings_existing_currency', 'savings_existing_date');"
 }
 
 // --------------------------------------------------------------------------- commands
@@ -1320,6 +1451,13 @@ function goalBalance(goal) {
   return D.sub(D.sum(ins), D.sum(outs))
 }
 
+// The goal's opening balance (decimal string), "0" without one.
+function goalOpening(goal) {
+  var moves = goal.moves || []
+  for (var i = 0; i < moves.length; ++i) if (Number(moves[i].opening) === 1) return String(moves[i].amount)
+  return "0"
+}
+
 // { saved, remaining, fraction (0..1), reached } for a goal.
 function goalProgress(goal) {
   var saved = goal.saved !== undefined ? String(goal.saved) : goalBalance(goal)
@@ -1456,7 +1594,7 @@ function savingsStatus(load, year, month, main) {
     var moves = g.moves || []
     for (var k = 0; k < moves.length; ++k) {
       var mv = moves[k]
-      if (mv.date < first || mv.date >= next) continue
+      if (Number(mv.opening) === 1 || mv.debtPaymentId || mv.date < first || mv.date >= next) continue
       var c = convertLatest(load, mv.amount, g.currency, main) || 0
       contributed += mv.direction === "out" ? -c : c
     }
@@ -1471,6 +1609,47 @@ function savingsStatus(load, year, month, main) {
     contributed: round(contributed), unallocated: round(saved - contributed),
     inGoals: round(inGoals), goalCount: goals.length, reachedCount: reached, unconvertible: unconvertible + t.unconvertible
   }
+}
+
+// Existing savings from settings → { amount, currency, date } or null.
+function existingSavings(load) {
+  var s = (load && load.settings) || {}
+  var a = String(s.savings_existing || "")
+  var cur = normCurrency(s.savings_existing_currency)
+  if (!D.isCanonical(a) || !D.isPositive(a) || !cur || !isIsoDate(s.savings_existing_date)) return null
+  return { amount: a, currency: cur, date: String(s.savings_existing_date) }
+}
+
+// Everything saved in `main`: the existing savings (latest rates), income
+// minus expenses since their "as of" day (each entry at its day's rate), and
+// debt repayments sent to savings (on or after that day; latest rates).
+// → { existing, existingMain, since, repaid, repaidCount, total, unconvertible },
+// or null with neither existing savings nor such repayments. existingMain and
+// total are null when there's no rate for the existing savings.
+function totalSavings(load, main) {
+  var ex = existingSavings(load)
+  var dec = currencyDecimals(main)
+  function round(n) { return Number(D.fromNumber(n, dec)) }
+  var byCur = {}, count = 0
+  var deps = (load && load.savingsDeposits) || []
+  for (var i = 0; i < deps.length; ++i) {
+    if (ex && String(deps[i].date) < ex.date) continue           // already in the existing savings
+    var cur = String(deps[i].currency)
+    byCur[cur] = D.add(byCur[cur] || "0", String(deps[i].amount))
+    count++
+  }
+  if (!ex && count === 0) return null
+  var repaid = 0, unconvertible = 0
+  for (var c in byCur) {
+    var v = convertLatest(load, byCur[c], c, main)
+    if (v === null) unconvertible++
+    else repaid += v
+  }
+  var s = (ex && load.sinceSavings) || {}
+  var since = round((Number(s.income) || 0) - (Number(s.expense) || 0))
+  var base = ex ? convertLatest(load, ex.amount, ex.currency, main) : 0
+  return { existing: ex, existingMain: base, since: since, repaid: round(repaid), repaidCount: count,
+    total: base === null ? null : round(base + since + repaid), unconvertible: unconvertible + (Number(s.unconvertible) || 0) }
 }
 
 // Donut slices: each goal's balance in `main` (latest rates), largest first.

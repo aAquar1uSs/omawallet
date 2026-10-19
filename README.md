@@ -16,6 +16,9 @@ month's balance; click it for a keyboard-first panel:
   with your average, best month and target streak. **Goals** (a trip, a car, a safety cushion) have a target,
   optional deadline and color; put money in or take it out, and each goal shows its progress and
   "≈ X a month to make it". Moving money into a goal is a transfer, not spending: it never adds a transaction.
+  Savings you had before omawallet go in **Already saved** (on a new goal or when editing one): they count toward
+  the goal's progress but not toward any month. **Add savings** on the Overview records what you already have
+  (any currency, as of a day); **Total savings** is that amount plus income minus expenses from that day on.
 
   ![omawallet savings overview](preview-savings.png)
 
@@ -24,7 +27,8 @@ month's balance; click it for a keyboard-first panel:
 - **Debts**: what you owe and what you're owed, with due dates, reminders, partial repayments and a
   payment history. A debt never touches Transactions or the statistics on its own: money only moves when
   you press **Pay** / **Got paid** and **confirm** the (full or partial) payment, which then adds one
-  transaction in category *Debt*. Open balances show on the Summary's Debts card.
+  transaction in category *Debt*. Money owed to you can instead **go to savings** (or into a goal in the
+  debt's currency): no transaction, this month's income stays as it is, and **Total savings** grows. Open balances show on the Summary's Debts card.
 - **Recurring**: subscriptions, rent, salary… weekly / monthly / yearly (every N, optional end date). Each
   occurrence is added to Transactions automatically on its date, including days the computer was off;
   pause/resume, edit, and a "≈ X / month" total.
@@ -77,7 +81,7 @@ omarchy-shell omawallet convert 100 USD UAH   # {"ok":true,"result":4490.61,"tex
 omarchy-shell omawallet openTab summary  # add | transactions | summary | debts | recurring | savings | convert | settings | categories
 omarchy-shell omawallet debts            # open balances (main currency) and every debt
 omarchy-shell omawallet upcoming         # active recurring payments with their next dates
-omarchy-shell omawallet savings          # monthly target vs saved (main currency) and every goal's progress
+omarchy-shell omawallet savings          # monthly target vs saved, total savings (main currency) and every goal's progress
 omarchy-shell omawallet payDebt 3        # opens debt #3's confirmation card (never records by itself)
 omarchy-shell omawallet checkUpdates     # opens Settings and checks for a plugin update
 omarchy-shell omawallet toggle           # open | close | toggle

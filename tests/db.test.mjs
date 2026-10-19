@@ -462,6 +462,132 @@ test("goals: moves are transfers, withdrawals can't exceed the balance", () => {
   })
 })
 
+test("goal opening balance: counts toward progress, not toward a month", () => {
+  withDb(({ sql }) => {
+    sql(Db.addGoalSql({ name: "Cushion", target: "1000", currency: "USD", opening: "400" }))
+    sql(Db.addGoalSql({ name: "Bike", target: "500", currency: "USD", opening: "" }))
+    assert.throws(() => Db.addGoalSql({ name: "x", target: "1", currency: "USD", opening: "-5" }))
+    let load = Db.parseLoad(sql(Db.loadSql(2026, 9, "USD")))
+    const [g, bike] = load.goals
+    assert.equal(g.saved, "400")
+    assert.equal(Db.goalOpening(g), "400")
+    assert.equal(bike.moves.length, 0)
+    assert.equal(sql("SELECT COUNT(*) FROM transactions;").trim(), "0")
+
+    // The opening move lists last and isn't this month's contribution.
+    sql(Db.addGoalMoveSql(g.id, "in", "100", Db.today(), ""))
+    load = Db.parseLoad(sql(Db.loadSql(new Date().getFullYear(), new Date().getMonth(), "USD")))
+    assert.equal(load.goals[0].moves.at(-1).opening, 1)
+    const st = Db.savingsStatus(load, new Date().getFullYear(), new Date().getMonth(), "USD")
+    assert.equal(st.contributed, 100)
+    assert.equal(st.inGoals, 500)
+
+    // Change, add later, remove; lowering below what was taken out is refused.
+    assert.equal(sql(Db.setGoalOpeningSql(g.id, "450")).trim(), "1")
+    assert.equal(sql(Db.setGoalOpeningSql(bike.id, "50")).trim(), "1")
+    sql(Db.addGoalMoveSql(g.id, "out", "500", Db.today(), ""))           // balance 50
+    assert.equal(sql(Db.setGoalOpeningSql(g.id, "399")).trim(), "0")
+    assert.equal(sql(Db.setGoalOpeningSql(g.id, "")).trim(), "0")
+    assert.equal(sql(Db.setGoalOpeningSql(g.id, "400")).trim(), "1")     // balance 0
+    assert.equal(sql(Db.setGoalOpeningSql(bike.id, "")).trim(), "1")
+    load = Db.parseLoad(sql(Db.loadSql(2026, 9, "USD")))
+    assert.deepEqual(load.goals.map(x => [x.saved, Db.goalOpening(x)]), [["0", "400"], ["0", "0"]])
+
+    // updateGoalSql sets it too (second line).
+    assert.equal(sql(Db.updateGoalSql(bike.id, { name: "Bike", target: "500", currency: "USD", opening: "75" })).trim(), "1\n1")
+    load = Db.parseLoad(sql(Db.loadSql(2026, 9, "USD")))
+    assert.equal(load.goals[1].saved, "75")
+  })
+})
+
+test("existing savings: amount as of a day plus what was saved since", () => {
+  withDb(({ sql }) => {
+    saveRates(sql, "2026-01-01", { USD: 1, UAH: 40 })
+    sql(Db.setSettingSql("main_currency", "UAH"))
+    sql(Db.addTransactionSql("income", "9999", "UAH", null, "", at(2026, 8, 30)))  // before: not counted
+    sql(Db.addTransactionSql("income", "100", "USD", null, "", at(2026, 9, 1)))    // 4000, the day itself counts
+    sql(Db.addTransactionSql("expense", "1500", "UAH", null, "", at(2026, 9, 3)))
+    sql(Db.addTransactionSql("expense", "10", "EUR", null, "", at(2026, 9, 4)))    // no rate
+
+    let load = Db.parseLoad(sql(Db.loadSql(2026, 9, "UAH")))
+    assert.equal(Db.existingSavings(load), null)
+    assert.equal(Db.totalSavings(load, "UAH"), null)
+
+    assert.throws(() => Db.setExistingSavingsSql("0", "UAH", "2026-10-01"))
+    assert.throws(() => Db.setExistingSavingsSql("5", "XX", "2026-10-01"))
+    assert.throws(() => Db.setExistingSavingsSql("5", "UAH", "2026-02-30"))
+    sql(Db.setExistingSavingsSql("1000", "USD", "2026-10-01"))
+    load = Db.parseLoad(sql(Db.loadSql(2026, 8, "UAH")))                        // any viewed month
+    assert.deepEqual(Db.existingSavings(load), { amount: "1000", currency: "USD", date: "2026-10-01" })
+    assert.deepEqual(Db.totalSavings(load, "UAH"),
+      { existing: { amount: "1000", currency: "USD", date: "2026-10-01" }, existingMain: 40000, since: 2500,
+        repaid: 0, repaidCount: 0, total: 42500, unconvertible: 1 })
+
+    sql(Db.clearExistingSavingsSql())
+    load = Db.parseLoad(sql(Db.loadSql(2026, 9, "UAH")))
+    assert.equal(Db.totalSavings(load, "UAH"), null)
+  })
+})
+
+test("repayments owed to you can go straight to savings or a goal", () => {
+  withDb(({ sql }) => {
+    saveRates(sql, "2026-01-01", { USD: 1, UAH: 40 })
+    sql(Db.setSettingSql("main_currency", "UAH"))
+    sql(Db.addDebtSql({ direction: "owed", person: "Ira", amount: "3000", currency: "UAH", startDate: "2026-09-01" }))
+    sql(Db.addDebtSql({ direction: "owe", person: "Max", amount: "100", currency: "UAH", startDate: "2026-09-01" }))
+    sql(Db.addGoalSql({ name: "Car", target: "50000", currency: "UAH" }))
+    sql(Db.addGoalSql({ name: "Trip", target: "500", currency: "USD" }))
+    let load = Db.parseLoad(sql(Db.loadSql(2026, 9, "UAH")))
+    const ira = load.debts.find(d => d.person === "Ira"), max = load.debts.find(d => d.person === "Max")
+    const car = load.goals.find(g => g.name === "Car"), trip = load.goals.find(g => g.name === "Trip")
+    assert.equal(Db.totalSavings(load, "UAH"), null)
+
+    assert.throws(() => Db.confirmDebtPaymentSql(ira.id, "1", "2026-10-02", "", "goal:x"))
+    assert.equal(sql(Db.confirmDebtPaymentSql(max.id, "50", "2026-10-02", "", "savings")).trim(), "0")          // only money owed to you
+    assert.equal(sql(Db.confirmDebtPaymentSql(ira.id, "50", "2026-10-02", "", "goal:" + trip.id)).trim(), "0") // other currency
+    assert.equal(sql(Db.confirmDebtPaymentSql(ira.id, "1000", "2026-10-02", "", "savings")).trim(), "1")
+    assert.equal(sql(Db.confirmDebtPaymentSql(ira.id, "1500", "2026-10-03", "cash", "goal:" + car.id)).trim(), "1")
+    assert.equal(sql(Db.confirmDebtPaymentSql(ira.id, "500", "2026-10-04", "")).trim(), "1")                   // as income
+    assert.equal(sql("SELECT COUNT(*) FROM transactions;").trim(), "1")
+    assert.equal(sql("SELECT COUNT(*) FROM debt_payments;").trim(), "3")
+
+    load = Db.parseLoad(sql(Db.loadSql(2026, 9, "UAH")))
+    const debt = load.debts.find(d => d.person === "Ira")
+    assert.equal(Db.debtRemaining(debt), "0")
+    assert.deepEqual(debt.payments.map(p => [p.amount, p.toSavings, p.goalName, p.transactionId !== null]),
+      [["500", 0, null, true], ["1500", 1, "Car", false], ["1000", 1, null, false]])
+    const g = load.goals.find(x => x.name === "Car")
+    assert.equal(g.saved, "1500")
+    assert.equal(g.moves[0].note, "Repaid by Ira — cash")
+    // Not income, not this month's contribution to goals; all of it is in the total.
+    const st = Db.savingsStatus(load, 2026, 9, "UAH")
+    assert.deepEqual([st.income, st.saved, st.contributed, st.inGoals], [500, 500, 0, 1500])
+    let t = Db.totalSavings(load, "UAH")
+    assert.deepEqual([t.existing, t.since, t.repaid, t.repaidCount, t.total], [null, 0, 2500, 2, 2500])
+
+    // With existing savings, earlier repayments are already part of it; the
+    // income one counts once, through "since".
+    sql(Db.setExistingSavingsSql("10000", "UAH", "2026-10-03"))
+    load = Db.parseLoad(sql(Db.loadSql(2026, 9, "UAH")))
+    t = Db.totalSavings(load, "UAH")
+    assert.deepEqual([t.since, t.repaid, t.repaidCount, t.total], [500, 1500, 1, 12000])
+
+    // Deleting the repayment also takes it out of the goal, unless it was spent from there.
+    const goalPay = debt.payments.find(p => p.goalName === "Car")
+    sql(Db.addGoalMoveSql(g.id, "out", "1000", "2026-10-05", ""))
+    assert.equal(sql(Db.deleteDebtPaymentSql(goalPay.id)).trim(), "0")
+    assert.equal(sql(Db.deleteDebtSql(debt.id)).trim(), "0")
+    assert.equal(sql("SELECT COUNT(*) FROM debt_payments;").trim(), "3")
+    assert.equal(sql("SELECT COUNT(*) FROM transactions;").trim(), "1")
+    sql(Db.addGoalMoveSql(g.id, "in", "1000", "2026-10-06", ""))
+    assert.equal(sql(Db.deleteDebtPaymentSql(goalPay.id)).trim(), "1")
+    assert.equal(sql("SELECT COUNT(*) FROM goal_moves WHERE debt_payment_id IS NOT NULL;").trim(), "0")
+    assert.equal(sql(Db.deleteDebtSql(debt.id)).trim(), "1")
+    assert.equal(sql("SELECT COUNT(*) FROM debt_payments;").trim(), "0")
+    assert.equal(sql("SELECT COUNT(*) FROM transactions;").trim(), "0")
+  })
+})
+
 test("goalMonthlyNeeded spreads the remainder over the months left", () => {
   const goal = { target: "1200", currency: "USD", deadline: "2027-10-01", moves: [{ direction: "in", amount: "200" }] }
   assert.deepEqual(Db.goalMonthlyNeeded(goal, "2026-10-11"), { perMonth: 83.34, months: 12, overdue: false })

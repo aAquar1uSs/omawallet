@@ -28,6 +28,8 @@ Item {
     readonly property var history: root.db ? root.db.savingsHistory() : []
     readonly property var stats: root.db ? root.db.savingsStats(root.history) : null
     readonly property var target: root.db ? root.db.savingsTarget : null
+    readonly property var total: root.db ? root.db.totalSavings() : null
+    readonly property var existing: root.db ? root.db.existingSavings : null
     readonly property color muted: Qt.darker(root.foreground, 1.5)
 
     function money(v, opts) { return root.db ? root.db.format(v, root.main, opts) : "" }
@@ -62,6 +64,26 @@ Item {
         if (root.db.setSavingsTarget(root.tMode, v)) root.targetOpen = false
     }
 
+    // ---- existing savings editor
+    property bool existingOpen: false
+    property string eCurrency: ""
+
+    function openExisting() {
+        var e = root.db.existingSavings
+        root.eCurrency = e ? e.currency : root.main
+        existingCurrency.value = root.eCurrency
+        existingField.text = e ? root.db.amountText(e.amount) : ""
+        existingDate.text = e ? e.date : root.db.today()
+        root.existingOpen = true
+        Qt.callLater(function() { existingField.forceActiveFocus(); existingField.selectAll() })
+    }
+    function saveExisting() {
+        var v = root.db.parseAmount(existingField.text, root.eCurrency)
+        if (v === "") { root.toast.show("Enter how much you already have, e.g. 50000"); existingField.forceActiveFocus(); return }
+        if (!root.db.isIsoDate(existingDate.text)) { root.toast.show("Date must be YYYY-MM-DD"); existingDate.forceActiveFocus(); return }
+        if (root.db.setExistingSavings(v, root.eCurrency, existingDate.text)) root.existingOpen = false
+    }
+
     // ---- goal form (new / edit)
     property bool formOpen: false
     property int editId: -1
@@ -79,6 +101,7 @@ Item {
         root.fColor = p[(root.db.goals.length + 1) % p.length]
         nameField.text = ""
         goalTargetField.text = ""
+        openingField.text = ""
         deadlineField.text = ""
         root.formOpen = true
         Qt.callLater(function() { nameField.forceActiveFocus() })
@@ -91,6 +114,8 @@ Item {
         root.fColor = g.color
         nameField.text = g.name
         goalTargetField.text = root.db.amountText(g.target)
+        var opening = root.db.goalOpening(g)
+        openingField.text = opening === "0" ? "" : root.db.amountText(opening)
         deadlineField.text = g.deadline || ""
         root.formOpen = true
         Qt.callLater(function() { nameField.forceActiveFocus() })
@@ -99,9 +124,13 @@ Item {
         var amount = root.db.parseAmount(goalTargetField.text, root.fCurrency)
         if (nameField.text.trim() === "") { root.toast.show("What are you saving for?"); nameField.forceActiveFocus(); return }
         if (amount === "") { root.toast.show("Enter the target, e.g. 40000"); goalTargetField.forceActiveFocus(); return }
+        var opening = openingField.text.trim() === "" ? "" : root.db.parseAmount(openingField.text, root.fCurrency)
+        if (openingField.text.trim() !== "" && opening === "") {
+            root.toast.show("Already saved: enter an amount or leave it empty"); openingField.forceActiveFocus(); return
+        }
         var dl = deadlineField.text.trim()
         if (dl !== "" && !root.db.isIsoDate(dl)) { root.toast.show("Deadline must be YYYY-MM-DD or empty"); deadlineField.forceActiveFocus(); return }
-        var f = { name: nameField.text, target: amount, currency: root.fCurrency, deadline: dl, color: root.fColor }
+        var f = { name: nameField.text, target: amount, currency: root.fCurrency, deadline: dl, color: root.fColor, opening: opening }
         var ok = root.editId >= 0 ? root.db.updateGoal(root.editId, f) : root.db.addGoal(f)
         if (ok) root.formOpen = false
     }
@@ -151,6 +180,7 @@ Item {
         if (root.moveGoal) { moveAmount.forceActiveFocus(); return true }
         if (root.formOpen) { nameField.forceActiveFocus(); return true }
         if (root.targetOpen) { targetField.forceActiveFocus(); return true }
+        if (root.existingOpen) { existingField.forceActiveFocus(); return true }
         return false
     }
 
@@ -367,6 +397,118 @@ Item {
 
             RowLayout {
                 Layout.fillWidth: true
+                spacing: Style.spacing.controlGap
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.space(2)
+                    Text {
+                        Layout.fillWidth: true
+                        text: {
+                            var t = root.total
+                            if (!t) return "Already have savings? Add them to see your total"
+                            return "Total savings: " + (t.total === null ? "—" : root.money(t.total))
+                        }
+                        color: root.total && root.total.total !== null && root.total.total < 0 && root.db ? root.db.expenseColor : root.foreground
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.subtitle
+                        elide: Text.ElideRight
+                    }
+                    Caption {
+                        visible: root.total !== null
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        text: {
+                            var t = root.total
+                            if (!t) return ""
+                            var parts = []
+                            if (t.existing) {
+                                parts.push(root.db.format(t.existing.amount, t.existing.currency) + " on " + t.existing.date)
+                                parts.push(root.money(t.since, { sign: true }) + " saved since")
+                                if (t.existingMain === null) parts.push("no " + t.existing.currency + " rate yet")
+                            }
+                            if (t.repaidCount > 0)
+                                parts.push((t.existing ? root.money(t.repaid, { sign: true }) + " from " : "from ")
+                                    + (t.repaidCount === 1 ? "a repaid debt" : t.repaidCount + " repaid debts"))
+                            if (!t.existing) parts.push("add what you already have for the full picture")
+                            if (t.unconvertible > 0) parts.push(t.unconvertible + " without a rate, not counted")
+                            return parts.join(" · ")
+                        }
+                    }
+                }
+                Button {
+                    visible: !root.existingOpen
+                    text: root.existing ? "Change" : "Add savings"
+                    iconText: root.existing ? "" : ""
+                    bordered: true
+                    foreground: root.foreground
+                    onClicked: root.openExisting()
+                }
+            }
+
+            Card {
+                visible: root.existingOpen
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.spacing.controlGap
+                    TextField {
+                        id: existingField
+                        Layout.preferredWidth: Style.space(140)
+                        placeholderText: "e.g. 50000"
+                        foreground: root.foreground
+                        validator: RegularExpressionValidator { regularExpression: /[0-9 .,']{0,16}/ }
+                        onAccepted: root.saveExisting()
+                        KeyNavigation.tab: existingDate
+                    }
+                    SearchableDropdown {
+                        id: existingCurrency
+                        showLabel: false
+                        implicitWidth: Style.space(150)
+                        placeholderText: "Code or name…"
+                        options: root.db ? root.db.currencyPickerOptions : []
+                        onChanged: function(v) { root.eCurrency = v }
+                    }
+                    Caption { text: "as of" }
+                    TextField {
+                        id: existingDate
+                        Layout.preferredWidth: Style.space(120)
+                        placeholderText: "YYYY-MM-DD"
+                        foreground: root.foreground
+                        onAccepted: root.saveExisting()
+                        KeyNavigation.tab: existingField
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+                Caption {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    text: "Everything you have saved up to that day, goals included. Income minus expenses from that day on is added to it,"
+                        + " and so are debt repayments you send to savings."
+                        + " Nothing is added to Transactions."
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    Button {
+                        visible: root.existing !== null
+                        text: "Remove"
+                        bordered: true
+                        foreground: root.foreground
+                        onClicked: { root.db.clearExistingSavings(); root.existingOpen = false }
+                    }
+                    Item { Layout.fillWidth: true }
+                    Button { text: "Cancel"; bordered: true; foreground: root.foreground; onClicked: root.existingOpen = false }
+                    Button {
+                        text: "Save"
+                        iconText: ""
+                        bordered: true
+                        selected: true
+                        foreground: root.foreground
+                        onClicked: root.saveExisting()
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
                 Layout.fillHeight: false        // cards fill the row, the row stays compact
                 spacing: Style.space(8)
                 StatCard {
@@ -517,7 +659,7 @@ Item {
                         foreground: root.foreground
                         validator: RegularExpressionValidator { regularExpression: /[0-9 .,']{0,16}/ }
                         onAccepted: root.saveForm()
-                        KeyNavigation.tab: deadlineField
+                        KeyNavigation.tab: openingField
                     }
                     SearchableDropdown {
                         id: currencyPicker
@@ -533,6 +675,15 @@ Item {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: Style.spacing.controlGap
+                    TextField {
+                        id: openingField
+                        Layout.preferredWidth: Style.space(130)
+                        placeholderText: "Already saved"
+                        foreground: root.foreground
+                        validator: RegularExpressionValidator { regularExpression: /[0-9 .,']{0,16}/ }
+                        onAccepted: root.saveForm()
+                        KeyNavigation.tab: deadlineField
+                    }
                     TextField {
                         id: deadlineField
                         Layout.preferredWidth: Style.space(130)
@@ -576,7 +727,8 @@ Item {
                     Layout.fillWidth: true
                     Caption {
                         Layout.fillWidth: true
-                        text: "Money you put into a goal is set aside, not spent: it doesn't add a transaction."
+                        text: "Already saved: money you had for this before omawallet. It counts toward the goal, not toward this month."
+                            + " Money you put in is set aside, not spent: it doesn't add a transaction."
                         wrapMode: Text.WordWrap
                     }
                     Button { text: "Cancel"; bordered: true; foreground: root.foreground; onClicked: root.formOpen = false }
@@ -795,10 +947,12 @@ Item {
                                     readonly property int key: -Number(modelData.id) - 1
                                     Layout.fillWidth: true
                                     Layout.leftMargin: Style.space(14)
-                                    Caption { text: mv.modelData.date; Layout.preferredWidth: Style.space(90) }
+                                    readonly property bool opening: Number(modelData.opening) === 1
+                                    Caption { text: mv.opening ? "before" : mv.modelData.date; Layout.preferredWidth: Style.space(90) }
                                     Caption {
                                         Layout.fillWidth: true
                                         text: (mv.modelData.direction === "out" ? "−" : "+") + root.goalMoney(mv.modelData.amount, row.goal)
+                                            + (mv.opening ? "  ·  already saved" : "")
                                             + (mv.modelData.note ? "  ·  " + mv.modelData.note : "")
                                         color: mv.modelData.direction === "out" && root.db ? root.db.expenseColor : root.foreground
                                         elide: Text.ElideRight
