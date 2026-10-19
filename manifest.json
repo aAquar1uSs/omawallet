@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.aaquar1uss.omawallet",
   "name": "omawallet",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "author": "Oleksandr Panchenko",
   "license": "MIT",
   "description": "Track expenses and income from your bar: quick add, debts with reminders, recurring payments, multi-currency summaries, charts and a converter. Local SQLite, no account; optional daily exchange rates.",
